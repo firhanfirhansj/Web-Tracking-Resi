@@ -18,6 +18,17 @@ export interface ExtractedResi {
   };
   raw?: string;
   error?: string;
+  /** Model KiosAPI yang berhasil membaca gambar ini. */
+  model?: string;
+  /** Model yang sudah dicoba untuk gambar ini, berurutan. */
+  modelsTried?: string[];
+}
+
+export interface ModelStageStat {
+  model: string;
+  attempted: number;
+  succeeded: number;
+  continued: number;
 }
 
 export interface PricelistCity {

@@ -3,18 +3,24 @@
 // ====================================================================
 // Service untuk ekstrak data resi dari gambar via KiosAPI.
 //
-// Alur:
-//   1. Kirim gambar ke KiosAPI /v1/chat/completions (OpenAI-compatible)
-//   2. Format vision WAJIB: content = [{ type: "text" }, { type: "image_url" }]
-//      (format lama `images: [...]` + `format: "json"` adalah format Ollama,
-//       TIDAK dikenali KiosAPI dan selalu ditolak)
-//   3. Fallback ke model berikutnya kalau model utama gagal
+// Alur multi-model (Ekspor Data Resi):
+//   1. Semua gambar diproses dengan model pertama.
+//   2. Gambar yang berhasil langsung selesai (tidak dikirim ke model lain).
+//   3. Gambar yang gagal OTOMATIS dilanjutkan ke model berikutnya, berurutan,
+//      sampai salah satu model berhasil atau rantai model habis.
+//      Contoh: upload 10 resi, model pertama berhasil 3 → 7 resi sisanya
+//      diproses model kedua, lalu sisanya lagi ke model ketiga, dst.
+//   4. Model dibaca dari env KIOSAPI_MODELS (atau daftar default di bawah).
+//
+// Format vision WAJIB: content = [{ type: "text" }, { type: "image_url" }]
+// (format lama `images: [...]` + `format: "json"` adalah format Ollama,
+//  TIDAK dikenali KiosAPI dan selalu ditolak)
 //
 // Env var:
-//   - KIOSAPI_API_KEY          (wajib)
-//   - KIOSAPI_BASE_URL         (default: https://kiosapi.com)
-//   - KIOSAPI_MODEL            (default: agnes-3.0-flash)
-//   - KIOSAPI_FALLBACK_MODELS  (default: agnes-2.5-flash)
+//   - KIOSAPI_API_KEY   (wajib)
+//   - KIOSAPI_BASE_URL  (default: https://kiosapi.com)
+//   - KIOSAPI_MODELS    (opsional, rantai model dipisah koma; default 5 model
+//                        vision yang tersedia di akun KiosAPI — lihat model.txt)
 // ====================================================================
 
 export interface ExtractedResi {
@@ -35,11 +41,48 @@ export interface ExtractedResi {
   };
   raw?: string;
   error?: string;
+  /** Model KiosAPI yang berhasil membaca gambar ini. */
+  model?: string;
+  /** Model yang sudah dicoba untuk gambar ini, berurutan. */
+  modelsTried?: string[];
+  /** True kalau kegagalan bersifat fatal (API key ditolak) → rantai model dihentikan. */
+  fatal?: boolean;
+}
+
+/** Statistik satu tahap model di dalam satu batch. */
+export interface ModelStageStat {
+  model: string;
+  /** Jumlah gambar yang masuk ke tahap model ini. */
+  attempted: number;
+  /** Jumlah gambar yang berhasil dibaca model ini. */
+  succeeded: number;
+  /** Jumlah gambar yang gagal dan dilanjutkan ke model berikutnya. */
+  continued: number;
+}
+
+export interface BatchExtractResult {
+  results: ExtractedResi[];
+  /** Rantai model yang dipakai, berurutan. */
+  models: string[];
+  modelStats: ModelStageStat[];
 }
 
 export const KIOSAPI_BASE_URL = 'https://kiosapi.com';
-export const KIOSAPI_DEFAULT_MODEL = 'agnes-3.0-flash';
-export const KIOSAPI_FALLBACK_MODELS_DEFAULT = 'agnes-2.5-flash';
+
+/**
+ * Rantai model default — model vision yang tersedia di KiosAPI (model.txt).
+ * Urutan = prioritas. Model pertama dicoba dulu; gambar yang gagal
+ * dilanjutkan ke model berikutnya.
+ */
+export const KIOSAPI_DEFAULT_MODELS = [
+  'glm-5.3-flash-free',
+  'deepseek-v4.1-flash-free',
+  'minimax-m3.1-flash-free',
+  'mistral-large-4',
+  'step-5-preview'
+];
+
+export const KIOSAPI_DEFAULT_MODEL = KIOSAPI_DEFAULT_MODELS[0];
 
 /**
  * Samakan format base URL. Dokumentasi KiosAPI memakai dua gaya:
@@ -73,22 +116,51 @@ export function hasUsableKiosapiKey(apiKey?: string): boolean {
 export interface KiosapiRuntimeConfig {
   apiKey: string;
   baseUrl: string;
+  /** Model pertama di rantai (kompatibilitas field lama). */
   model: string;
+  /** Rantai model lengkap, berurutan. */
+  models: string[];
+  /** Model kedua dan seterusnya (kompatibilitas field lama). */
   fallbackModels: string[];
+}
+
+/** Pecah daftar model dari env (dukung pemisah koma maupun newline). */
+function parseModelList(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[\n,]+/)
+    .map((m) => m.trim())
+    .filter(Boolean);
+}
+
+/** Buang model duplikat sambil mempertahankan urutan prioritas. */
+function uniqueModels(list: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const model of list) {
+    const key = model.toLowerCase();
+    if (!model || seen.has(key)) continue;
+    seen.add(key);
+    out.push(model);
+  }
+  return out;
 }
 
 /** Baca konfigurasi KiosAPI dari environment (tanpa throw). */
 export function getKiosapiRuntimeConfig(): KiosapiRuntimeConfig {
   const apiKey = (process.env.KIOSAPI_API_KEY || '').trim();
   const baseUrl = normalizeKiosapiBaseUrl(process.env.KIOSAPI_BASE_URL);
-  const model = (process.env.KIOSAPI_MODEL || KIOSAPI_DEFAULT_MODEL).trim() || KIOSAPI_DEFAULT_MODEL;
-  const fallbackModels = (process.env.KIOSAPI_FALLBACK_MODELS || KIOSAPI_FALLBACK_MODELS_DEFAULT)
-    .split(',')
-    .map((m) => m.trim())
-    .filter(Boolean)
-    .filter((m) => m !== model);
 
-  return { apiKey, baseUrl, model, fallbackModels };
+  const configured = uniqueModels(parseModelList(process.env.KIOSAPI_MODELS));
+  const models = configured.length > 0 ? configured : [...KIOSAPI_DEFAULT_MODELS];
+
+  return {
+    apiKey,
+    baseUrl,
+    model: models[0],
+    models,
+    fallbackModels: models.slice(1)
+  };
 }
 
 /** Konfigurasi untuk request; lempar error yang jelas kalau key belum ada. */
@@ -102,7 +174,8 @@ function getKiosapiConfig(): KiosapiRuntimeConfig {
         '2. Buat API key di Console -> Tokens, pilih group yang sesuai model\n' +
         '3. Set KIOSAPI_API_KEY di environment (Vercel: Settings > Environment Variables, lokal: .env.local)\n' +
         '4. Deploy ulang aplikasi\n\n' +
-        'Model default: ' + KIOSAPI_DEFAULT_MODEL + ' (bisa diganti lewat KIOSAPI_MODEL).'
+        'Rantai model default: ' + KIOSAPI_DEFAULT_MODELS.join(' -> ') +
+        ' (bisa diganti lewat KIOSAPI_MODELS).'
     );
   }
   return config;
@@ -195,21 +268,27 @@ function normalizeKeys(input: any): ExtractedResi['data'] {
   };
 }
 
-// Rate limit group Free bersifat sementara. Retry dengan backoff supaya
-// sebagian gambar tidak gagal hanya karena request datang terlalu cepat.
-// Deadline per gambar menjaga satu request serverless tidak menggantung
-// lebih lama dari maxDuration di vercel.json.
-const MAX_ATTEMPTS_PER_MODEL = 3;
-const REQUEST_TIMEOUT_MS = 40_000;
-const IMAGE_DEADLINE_MS = 50_000;
-const MAX_RETRY_DELAY_MS = 15_000;
+// --------------------------------------------------------------------
+// Batas waktu
+// --------------------------------------------------------------------
+// Satu request serverless Vercel dibatasi maxDuration 60 detik (vercel.json).
+// Klien mengirim maksimal 2 foto per request. Karena itu tiap model diberi
+// jatah waktu kecil: 5 model x 8,5 detik = ~42 detik, masih di bawah 60 detik.
+// Tanpa batas per-model, model pertama bisa menghabiskan seluruh waktu dan
+// model berikutnya tidak pernah dicoba (bug lama).
+const MODEL_MAX_ATTEMPTS = 2;
+const REQUEST_TIMEOUT_MS = 8_000;
+const MODEL_DEADLINE_MS = 8_500;
+const BATCH_DEADLINE_MS = 50_000;
+const MIN_ATTEMPT_TIME_MS = 1_500;
+const MAX_RETRY_DELAY_MS = 6_000;
 const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Delay dari header Retry-After, atau backoff 1s/2s/4s + jitter. */
+/** Delay dari header Retry-After, atau backoff 1s/2s + jitter. */
 function getRetryDelayMs(res: Response | null, attempt: number): number {
   const header = res?.headers.get('retry-after');
   if (header) {
@@ -234,6 +313,10 @@ function describeHttpError(status: number, body: string, model: string): string 
   }
   if (status === 401 || status === 403) {
     return `KiosAPI menolak API key (HTTP ${status}, model ${model}). Periksa KIOSAPI_API_KEY dan group token.` +
+      (detail ? ` Detail: ${detail}` : '');
+  }
+  if (status === 404 || status === 400 || status === 422) {
+    return `Model ${model} tidak tersedia / tidak mendukung gambar (HTTP ${status}).` +
       (detail ? ` Detail: ${detail}` : '');
   }
   return `KiosAPI HTTP ${status} (model ${model}): ${detail || 'tanpa pesan'}`;
@@ -296,27 +379,46 @@ function contentToText(content: any): string {
   return '';
 }
 
-/** Ekstrak satu gambar menggunakan KiosAPI dengan retry + fallback model. */
+export interface ExtractResiOptions {
+  /** Batasi ke satu model saja (dipakai pipeline batch bertahap). */
+  model?: string;
+  /** Rantai model kalau `model` tidak diisi. */
+  models?: string[];
+  /** Jumlah percobaan per model (default 2). */
+  attempts?: number;
+  /** Batas waktu satu model untuk satu gambar (default 8,5 detik). */
+  deadlineMs?: number;
+}
+
+/**
+ * Ekstrak satu gambar dengan SATU model (kalau options.model diisi) atau
+ * mencoba seluruh rantai model secara berurutan (fallback per gambar).
+ */
 export async function extractResiFromImage(
   filename: string,
   imageBase64: string,
-  mimeType: string = 'image/jpeg'
+  mimeType: string = 'image/jpeg',
+  options: ExtractResiOptions = {}
 ): Promise<ExtractedResi> {
-  const { apiKey, baseUrl, model, fallbackModels } = getKiosapiConfig();
+  const { apiKey, baseUrl, models: chain } = getKiosapiConfig();
 
-  const modelsToTry = Array.from(new Set([model, ...fallbackModels]));
+  const modelsToTry = uniqueModels(
+    options.model ? [options.model] : options.models && options.models.length > 0 ? options.models : chain
+  );
   const imagePart = buildImagePart(imageBase64, mimeType);
-  const deadline = Date.now() + IMAGE_DEADLINE_MS;
+  const attempts = Math.max(1, options.attempts ?? MODEL_MAX_ATTEMPTS);
+  const modelDeadlineMs = Math.max(MIN_ATTEMPT_TIME_MS, options.deadlineMs ?? MODEL_DEADLINE_MS);
+
+  const modelsTried: string[] = [];
   let lastError = '';
 
   for (const tryModel of modelsToTry) {
-    // 429 berasal dari kapasitas group Free yang dipakai bersama, jadi
-    // model fallback tidak akan menolong. 5xx masih dicoba ke model lain.
-    let sharedCapacityFailure = false;
+    modelsTried.push(tryModel);
+    const deadline = Date.now() + modelDeadlineMs;
 
-    for (let attempt = 0; attempt < MAX_ATTEMPTS_PER_MODEL; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       const remaining = deadline - Date.now();
-      if (remaining < 2_000) {
+      if (remaining < MIN_ATTEMPT_TIME_MS) {
         lastError = `Waktu habis saat memproses ${filename} (model ${tryModel}).`;
         break;
       }
@@ -348,21 +450,19 @@ export async function extractResiFromImage(
           const errText = await res.text().catch(() => '');
           lastError = describeHttpError(res.status, errText, tryModel);
 
+          // API key ditolak → semua model pada key ini juga akan ditolak.
           if (res.status === 401 || res.status === 403) {
-            return { filename, ok: false, error: lastError };
+            return { filename, ok: false, error: lastError, modelsTried, fatal: true };
           }
 
-          if (RETRYABLE_HTTP_STATUS.has(res.status)) {
-            sharedCapacityFailure = res.status === 429;
+          if (RETRYABLE_HTTP_STATUS.has(res.status) && attempt < attempts - 1) {
             const delay = getRetryDelayMs(res, attempt);
-            if (attempt < MAX_ATTEMPTS_PER_MODEL - 1 && Date.now() + delay < deadline) {
+            if (Date.now() + delay + MIN_ATTEMPT_TIME_MS < deadline) {
               await sleep(delay);
               continue;
             }
-            break;
           }
-
-          // Model tidak mendukung vision / tidak ada di group: coba fallback.
+          // Gagal model ini → lanjut ke model berikutnya.
           break;
         }
 
@@ -370,10 +470,9 @@ export async function extractResiFromImage(
         const apiError = json?.error;
         if (apiError) {
           lastError = `KiosAPI error (${tryModel}): ${apiError?.message || JSON.stringify(apiError)}`;
-          if (/rate.?limit|too many|quota/i.test(lastError)) {
-            sharedCapacityFailure = true;
+          if (/rate.?limit|too many|quota/i.test(lastError) && attempt < attempts - 1) {
             const delay = getRetryDelayMs(res, attempt);
-            if (attempt < MAX_ATTEMPTS_PER_MODEL - 1 && Date.now() + delay < deadline) {
+            if (Date.now() + delay + MIN_ATTEMPT_TIME_MS < deadline) {
               await sleep(delay);
               continue;
             }
@@ -388,10 +487,34 @@ export async function extractResiFromImage(
           break;
         }
 
+        const data = normalizeKeys(parsed);
+        // JSON valid tapi SEMUA field kosong = model gagal membaca gambar.
+        // Perlakukan sebagai gagal supaya gambar dilanjutkan ke model berikutnya,
+        // bukan masuk ke ekspor sebagai baris kosong.
+        const readable = Boolean(
+          data?.noResi ||
+            data?.pengirim ||
+            data?.penerima ||
+            data?.alamat ||
+            data?.ekspedisi ||
+            data?.tujuan ||
+            data?.tanggalKirim ||
+            data?.harga != null ||
+            data?.loadKg != null ||
+            data?.jumlahBarang != null ||
+            data?.asuransi != null
+        );
+        if (!readable) {
+          lastError = `Model ${tryModel} tidak berhasil membaca data apa pun dari gambar.`;
+          break;
+        }
+
         return {
           filename,
           ok: true,
-          data: normalizeKeys(parsed)
+          data,
+          model: tryModel,
+          modelsTried
         };
       } catch (e: any) {
         const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
@@ -400,36 +523,123 @@ export async function extractResiFromImage(
           : `${tryModel}: ${e?.message || 'Gagal memanggil KiosAPI'}`;
 
         // Error jaringan sesaat: ulangi kalau masih ada waktu.
-        if (attempt < MAX_ATTEMPTS_PER_MODEL - 1 && Date.now() + 1_000 < deadline) {
-          await sleep(getRetryDelayMs(null, attempt));
-          continue;
+        if (attempt < attempts - 1) {
+          const delay = getRetryDelayMs(null, attempt);
+          if (Date.now() + delay + MIN_ATTEMPT_TIME_MS < deadline) {
+            await sleep(delay);
+            continue;
+          }
         }
         break;
       }
     }
-
-    if (sharedCapacityFailure) break;
   }
 
   return {
     filename,
     ok: false,
-    error: lastError || 'Semua model KiosAPI gagal memproses gambar.'
+    error: lastError || 'Semua model KiosAPI gagal memproses gambar.',
+    modelsTried
   };
 }
 
-/** Ekstrak batch menggunakan KiosAPI dengan fallback multi-model. */
+/**
+ * Proses batch secara bertahap per model:
+ *   Tahap 1 (model pertama) → semua gambar.
+ *   Tahap 2 (model kedua)   → hanya gambar yang GAGAL di tahap 1.
+ *   ...dan seterusnya sampai rantai model habis.
+ *
+ * Hasil akhir selalu urut sesuai `items`.
+ */
 export async function extractResiBatchKiosapi(
   items: { filename: string; base64: string; mimeType?: string }[],
   concurrency: number = 2
-): Promise<ExtractedResi[]> {
-  const results: ExtractedResi[] = [];
-  for (let i = 0; i < items.length; i += concurrency) {
-    const slice = items.slice(i, i + concurrency);
-    const chunk = await Promise.all(
-      slice.map((it) => extractResiFromImage(it.filename, it.base64, it.mimeType || 'image/jpeg'))
-    );
-    results.push(...chunk);
+): Promise<BatchExtractResult> {
+  const { models } = getKiosapiConfig();
+  const safeConcurrency = Math.max(1, Math.min(4, Math.floor(concurrency) || 1));
+
+  const results: (ExtractedResi | undefined)[] = new Array(items.length).fill(undefined);
+  const triedModels: string[][] = items.map(() => []);
+  const lastErrorPerItem: string[] = items.map(() => '');
+  const modelStats: ModelStageStat[] = [];
+
+  let pending = items.map((_, index) => index);
+  let fatalError = '';
+  const batchDeadline = Date.now() + BATCH_DEADLINE_MS;
+
+  for (const model of models) {
+    if (pending.length === 0 || fatalError) break;
+    if (Date.now() + MIN_ATTEMPT_TIME_MS >= batchDeadline) break;
+
+    const stat: ModelStageStat = {
+      model,
+      attempted: pending.length,
+      succeeded: 0,
+      continued: 0
+    };
+    const nextPending: number[] = [];
+
+    for (let i = 0; i < pending.length; i += safeConcurrency) {
+      const slice = pending.slice(i, i + safeConcurrency);
+      const chunk = await Promise.all(
+        slice.map(async (index) => {
+          const item = items[index];
+          const remainingBudget = batchDeadline - Date.now();
+          const deadlineMs = Math.max(
+            MIN_ATTEMPT_TIME_MS,
+            Math.min(MODEL_DEADLINE_MS, remainingBudget)
+          );
+          const result = await extractResiFromImage(
+            item.filename,
+            item.base64,
+            item.mimeType || 'image/jpeg',
+            { model, deadlineMs }
+          );
+          return { index, result };
+        })
+      );
+
+      for (const { index, result } of chunk) {
+        if (result.ok) {
+          results[index] = { ...result, modelsTried: [...triedModels[index], model] };
+          stat.succeeded++;
+        } else {
+          triedModels[index].push(model);
+          lastErrorPerItem[index] = result.error || '';
+          if (result.fatal) fatalError = result.error || 'API key KiosAPI ditolak.';
+          nextPending.push(index);
+        }
+      }
+    }
+
+    stat.continued = nextPending.length;
+    modelStats.push(stat);
+    pending = nextPending;
   }
-  return results;
+
+  for (const index of pending) {
+    results[index] = {
+      filename: items[index].filename,
+      ok: false,
+      error:
+        fatalError ||
+        lastErrorPerItem[index] ||
+        'Semua model KiosAPI gagal membaca gambar ini.',
+      modelsTried: triedModels[index]
+    };
+  }
+
+  return {
+    results: results.map(
+      (result, index): ExtractedResi =>
+        result || {
+          filename: items[index].filename,
+          ok: false,
+          error: 'Tidak diproses.',
+          modelsTried: triedModels[index]
+        }
+    ),
+    models,
+    modelStats
+  };
 }

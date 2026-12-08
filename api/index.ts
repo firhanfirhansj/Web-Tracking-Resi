@@ -59,7 +59,7 @@ app.get('/api/debug/startup', (_req, res) => {
         KIOSAPI_API_KEY_set: Boolean(process.env.KIOSAPI_API_KEY),
         KIOSAPI_API_KEY_len: (process.env.KIOSAPI_API_KEY || '').trim().length,
         KIOSAPI_BASE_URL_val: process.env.KIOSAPI_BASE_URL || '(default: https://kiosapi.com)',
-        KIOSAPI_MODEL_val: process.env.KIOSAPI_MODEL || '(default: agnes-3.0-flash)',
+        KIOSAPI_MODELS_val: process.env.KIOSAPI_MODELS || '(default: glm-5.3-flash-free,deepseek-v4.1-flash-free,minimax-m3.1-flash-free,mistral-large-4,step-5-preview)',
         VERCEL: process.env.VERCEL || '(unset)',
         VERCEL_ENV: process.env.VERCEL_ENV || '(unset)',
         NODE_ENV: process.env.NODE_ENV || '(unset)'
@@ -682,14 +682,18 @@ app.post('/api/ai/extract-resi', (req, res) => {
       });
     }
     try {
-      const results = await extractResiBatchKiosapi(items, 2);
+      // Multi-model: gambar yang gagal dibaca model pertama otomatis
+      // dilanjutkan ke model berikutnya (lihat aiExtract.ts).
+      const batch = await extractResiBatchKiosapi(items, 2);
       return res.json({
         status: 200,
         code: 200,
-        total: results.length,
-        success: results.filter((r) => r.ok).length,
-        failed: results.filter((r) => !r.ok).length,
-        results
+        total: batch.results.length,
+        success: batch.results.filter((r) => r.ok).length,
+        failed: batch.results.filter((r) => !r.ok).length,
+        models: batch.models,
+        modelStats: batch.modelStats,
+        results: batch.results
       });
     } catch (e: any) {
       const message = String(e?.message || 'unknown');
@@ -709,7 +713,7 @@ app.post('/api/ai/extract-resi', (req, res) => {
 // sekaligus: key valid, server reachable, dan model vision tersedia untuk
 // group token tersebut. Tidak pernah mengembalikan nilai API key.
 app.get('/api/ai/health', async (_req, res) => {
-  const { apiKey, baseUrl, model } = getKiosapiRuntimeConfig();
+  const { apiKey, baseUrl, model, models } = getKiosapiRuntimeConfig();
   const apiKeyPresent = hasUsableKiosapiKey(apiKey);
 
   if (!apiKeyPresent) {
@@ -719,6 +723,7 @@ app.get('/api/ai/health', async (_req, res) => {
       configured: false,
       reachable: false,
       model,
+      models,
       baseUrl,
       apiKeyPresent: false,
       error:
@@ -739,14 +744,20 @@ app.get('/api/ai/health', async (_req, res) => {
       ? payload.data.map((m: any) => String(m?.id || '')).filter(Boolean)
       : [];
 
-    // Kalau daftar model tidak bisa dibaca, jangan klaim model tidak tersedia.
-    const modelAvailable = ids.length > 0 ? ids.includes(model) : undefined;
+    // Status tiap model di rantai. Kalau daftar model tidak bisa dibaca,
+    // jangan klaim model tidak tersedia (available = undefined).
+    const modelStatus = models.map((id) => ({
+      id,
+      available: ids.length > 0 ? ids.includes(id) : undefined
+    }));
+    const availableCount = modelStatus.filter((m) => m.available === true).length;
+    const modelAvailable = ids.length > 0 ? availableCount > 0 : undefined;
 
     let error: string | undefined;
     if (!r.ok) {
       error = payload?.error?.message || payload?.message || `KiosAPI HTTP ${r.status}`;
     } else if (modelAvailable === false) {
-      error = `Model "${model}" tidak ada di daftar model untuk API key ini. Cek GET /v1/models atau ganti KIOSAPI_MODEL.`;
+      error = `Tidak ada model di rantai KIOSAPI_MODELS yang tersedia untuk API key ini. Cek GET /v1/models atau ubah KIOSAPI_MODELS.`;
     }
 
     return res.json({
@@ -755,6 +766,8 @@ app.get('/api/ai/health', async (_req, res) => {
       configured: true,
       reachable: r.ok,
       model,
+      models,
+      modelStatus,
       baseUrl,
       apiKeyPresent: true,
       modelAvailable,
@@ -767,6 +780,7 @@ app.get('/api/ai/health', async (_req, res) => {
       configured: true,
       reachable: false,
       model,
+      models,
       baseUrl,
       apiKeyPresent: true,
       error: e?.message || 'KiosAPI tidak bisa dihubungi'

@@ -446,10 +446,11 @@ async function requestExtractBatch(chunk: File[]): Promise<ExtractedResi[]> {
 }
 
 /**
- * Kirim 1–50 gambar ke /api/ai/extract-resi (KiosAPI, model default
- * agnes-3.0-flash). Foto dikirim 2 per request agar tidak menabrak rate
- * limit group Free, lalu foto yang gagal karena error sementara dicoba
- * ulang satu per satu.
+ * Kirim 1–50 gambar ke /api/ai/extract-resi (KiosAPI multi-model).
+ * Server mencoba rantai model berurutan: gambar yang gagal dibaca model
+ * pertama otomatis dilanjutkan ke model berikutnya. Foto dikirim 2 per
+ * request agar tidak menabrak rate limit group Free, lalu foto yang masih
+ * gagal karena error sementara dicoba ulang satu per satu.
  */
 export async function extractResiWithAI(
   files: File[],
@@ -493,7 +494,7 @@ export async function extractResiWithAI(
   let completed = 0;
   let fatalError: string | null = null;
 
-  onStatus?.('Membaca data resi dengan AI…');
+  onStatus?.('Membaca data resi dengan AI (multi-model)…');
   for (const chunk of batches) {
     const start = completed;
     let chunkResults: ExtractedResi[];
@@ -558,6 +559,8 @@ export async function getAiHealth(): Promise<{
   configured: boolean;
   reachable: boolean;
   model: string;
+  models: string[];
+  modelStatus?: { id: string; available?: boolean }[];
   baseUrl: string;
   apiKeyPresent: boolean;
   modelAvailable?: boolean;
@@ -565,10 +568,20 @@ export async function getAiHealth(): Promise<{
 }> {
   const res = await fetch('/api/ai/health');
   const json = await res.json().catch(() => ({} as any));
+  const models: string[] = Array.isArray(json?.models)
+    ? json.models.map((m: any) => String(m || '')).filter(Boolean)
+    : [];
   return {
     configured: Boolean(json?.configured),
     reachable: Boolean(json?.reachable),
-    model: json?.model || 'agnes-3.0-flash',
+    model: json?.model || models[0] || 'glm-5.3-flash-free',
+    models,
+    modelStatus: Array.isArray(json?.modelStatus)
+      ? json.modelStatus.map((m: any) => ({
+          id: String(m?.id || ''),
+          available: typeof m?.available === 'boolean' ? m.available : undefined
+        }))
+      : undefined,
     baseUrl: json?.baseUrl || '',
     apiKeyPresent: Boolean(json?.apiKeyPresent),
     modelAvailable:

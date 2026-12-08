@@ -27,14 +27,18 @@ import {
 } from 'lucide-react';
 
 /**
- * ✅ Fitur Ekspor Data Resi dengan AI (perbaikan.txt #1).
- * User upload 1–50 gambar resi → AI (KiosAPI `agnes-3.0-flash`) extract
- * field-field penting → hasil bisa di-copy atau di-download CSV/Excel.
+ * ✅ Fitur Ekspor Data Resi dengan AI (multi-model KiosAPI).
+ * User upload 1–50 gambar resi → AI extract field-field penting. Gambar yang
+ * gagal dibaca satu model otomatis dilanjutkan ke model berikutnya → hasil
+ * bisa di-copy atau di-download CSV/Excel.
  */
 
 /** Ringkas error teknis jadi kalimat yang bisa dibaca user. */
 function friendlyAiError(message?: string): string {
   const m = message || 'Tanpa keterangan';
+  if (/semua model .* gagal/i.test(m)) return 'Semua model AI gagal membaca gambar ini.';
+  if (/tidak mendukung gambar|HTTP 400|HTTP 404|HTTP 422/i.test(m))
+    return 'Model tidak tersedia / tidak mendukung gambar untuk API key ini.';
   if (/429|rate.?limit|sibuk/i.test(m)) return 'Rate limit KiosAPI (429): server gratis sedang sibuk.';
   if (/timeout|waktu habis/i.test(m)) return 'Timeout: gambar terlalu lama diproses.';
   if (/HTTP 40[13]|KIOSAPI_API_KEY/i.test(m)) return 'API key KiosAPI ditolak atau belum di-set.';
@@ -58,6 +62,8 @@ export const ResiExport: React.FC = () => {
     configured: boolean;
     reachable: boolean;
     model: string;
+    models?: string[];
+    modelStatus?: { id: string; available?: boolean }[];
     apiKeyPresent?: boolean;
     modelAvailable?: boolean;
     error?: string;
@@ -194,8 +200,30 @@ export const ResiExport: React.FC = () => {
     names.push(r.filename);
     failureGroups.set(key, names);
   }
-  // Model dianggap siap kalau server reachable DAN model tersedia untuk key.
-  const aiReady = Boolean(aiHealth?.reachable && aiHealth.modelAvailable !== false);
+  // Model dianggap siap kalau server reachable DAN minimal satu model di
+  // rantai multi-model tersedia untuk API key ini.
+  const aiReady = Boolean(
+    aiHealth?.reachable &&
+      (aiHealth.modelStatus && aiHealth.modelStatus.length > 0
+        ? aiHealth.modelStatus.some((m) => m.available !== false)
+        : aiHealth.modelAvailable !== false)
+  );
+  const aiModelChain = aiHealth?.models?.length
+    ? aiHealth.models
+    : aiHealth?.model
+      ? [aiHealth.model]
+      : [];
+  const aiModelsUnavailable = (aiHealth?.modelStatus || [])
+    .filter((m) => m.available === false)
+    .map((m) => m.id);
+
+  // Berapa resi yang berhasil dibaca oleh masing-masing model.
+  const modelReadCounts = new Map<string, number>();
+  for (const r of results) {
+    if (!r.ok || !r.model) continue;
+    modelReadCounts.set(r.model, (modelReadCounts.get(r.model) || 0) + 1);
+  }
+  const modelReadSummary = [...modelReadCounts.entries()];
 
   // Format rupiah
   const formatRupiah = (val: number | null) => {
@@ -242,8 +270,18 @@ export const ResiExport: React.FC = () => {
             <div>
               {aiReady ? (
                 <div>
-                  <strong>AI siap.</strong> Provider: KiosAPI • Model:{' '}
-                  <span className="font-mono">{aiHealth.model}</span>
+                  <strong>AI siap (multi-model).</strong> Provider: KiosAPI
+                  <div className="font-mono text-[11px] mt-0.5 break-all">
+                    {aiModelChain.join(' → ')}
+                  </div>
+                  <div className="text-[10px] opacity-80 mt-0.5">
+                    Gambar yang gagal dibaca satu model otomatis dilanjutkan ke model berikutnya.
+                    {aiModelsUnavailable.length > 0 && (
+                      <span className="block">
+                        Tidak tersedia untuk API key ini: {aiModelsUnavailable.join(', ')}
+                      </span>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div>
@@ -251,7 +289,7 @@ export const ResiExport: React.FC = () => {
                   {!aiHealth.apiKeyPresent
                     ? 'Isi KIOSAPI_API_KEY di file .env (lokal) atau Vercel Environment Variables (production), lalu deploy ulang.'
                     : aiHealth.reachable && aiHealth.modelAvailable === false
-                      ? `Model "${aiHealth.model}" tidak tersedia untuk API key ini. Cek daftar model di GET /v1/models atau ganti KIOSAPI_MODEL.`
+                      ? 'Tidak ada model di rantai multi-model yang tersedia untuk API key ini. Cek daftar model di GET /v1/models atau ubah KIOSAPI_MODELS.'
                       : 'KiosAPI tidak bisa dihubungi — periksa KIOSAPI_BASE_URL, API key, atau koneksi internet.'}{' '}
                   {aiHealth.error && <span>Detail: {aiHealth.error}</span>}
                 </div>
@@ -396,6 +434,11 @@ export const ResiExport: React.FC = () => {
               <p className="text-xs text-slate-400 mt-0.5">
                 {successCount} berhasil • {failedCount} gagal dari {results.length} gambar
               </p>
+              {modelReadSummary.length > 0 && (
+                <p className="text-[10px] text-slate-500 mt-1 break-all">
+                  Model pembaca: {modelReadSummary.map(([m, c]) => `${m} (${c})`).join(' • ')}
+                </p>
+              )}
             </div>
             <div className="flex items-center gap-2 flex-wrap">
               <button
@@ -489,14 +532,29 @@ export const ResiExport: React.FC = () => {
                       </td>
                       <td className="py-2.5 px-2 text-center">
                         {r.ok ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 text-[10px] font-semibold">
-                            <CheckCircle2 className="w-3 h-3" />
-                            OK
-                          </span>
+                          <div className="flex flex-col items-center gap-0.5">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 text-[10px] font-semibold">
+                              <CheckCircle2 className="w-3 h-3" />
+                              OK
+                            </span>
+                            {r.model && (
+                              <span
+                                className="text-[9px] text-slate-500 font-mono max-w-[120px] truncate"
+                                title={`Dibaca oleh ${r.model}`}
+                              >
+                                {r.model}
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <span
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-400 text-[10px] font-semibold"
-                            title={r.error}
+                            title={
+                              (r.error || 'Gagal') +
+                              (r.modelsTried && r.modelsTried.length > 0
+                                ? ` | Dicoba: ${r.modelsTried.join(' → ')}`
+                                : '')
+                            }
                           >
                             <AlertTriangle className="w-3 h-3" />
                             Gagal
@@ -538,8 +596,9 @@ export const ResiExport: React.FC = () => {
                 ))}
               </ul>
               <p className="text-[10px] text-amber-200/70">
-                Jika penyebabnya rate limit, tunggu 1–2 menit sebelum menekan tombol ulangi. Kalau
-                tetap 429, cek quota/rate limit di dashboard KiosAPI.
+                Setiap foto gagal di atas sudah dicoba ke seluruh model AI secara berurutan (rantai
+                multi-model). Jika penyebabnya rate limit, tunggu 1–2 menit sebelum menekan tombol
+                ulangi. Kalau tetap 429, cek quota/rate limit di dashboard KiosAPI.
               </p>
             </div>
           )}
