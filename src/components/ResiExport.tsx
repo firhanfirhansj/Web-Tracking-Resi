@@ -129,7 +129,8 @@ export const ResiExport: React.FC = () => {
       const data = await extractResiWithAI(
         files,
         (completed, total) => setProgress({ current: completed, total }),
-        setStatus
+        setStatus,
+        aiModelChain
       );
       setResults(data);
     } catch (e: any) {
@@ -154,7 +155,8 @@ export const ResiExport: React.FC = () => {
       const data = await extractResiWithAI(
         retryFiles,
         (completed, total) => setProgress({ current: completed, total }),
-        setStatus
+        setStatus,
+        aiModelChain
       );
       setResults((prev) => {
         const next = [...prev];
@@ -596,9 +598,10 @@ export const ResiExport: React.FC = () => {
                 ))}
               </ul>
               <p className="text-[10px] text-amber-200/70">
-                Setiap foto gagal di atas sudah dicoba ke seluruh model AI secara berurutan (rantai
-                multi-model). Jika penyebabnya rate limit, tunggu 1–2 menit sebelum menekan tombol
-                ulangi. Kalau tetap 429, cek quota/rate limit di dashboard KiosAPI.
+                Foto diproses satu per satu dan otomatis dicoba ke seluruh model AI secara
+                berurutan. Saat KiosAPI membalas 429, sistem memberi jeda sebelum mencoba model
+                berikutnya. Kalau masih gagal, tunggu 1–2 menit lalu tekan tombol ulangi; kalau
+                tetap 429, cek quota/rate limit di dashboard KiosAPI.
               </p>
             </div>
           )}

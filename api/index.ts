@@ -622,6 +622,7 @@ app.get('/api/pricelist/cities', (_req, res) => {
 // --- AI Ekstrak Resi (multipart upload gambar) ---
 app.post('/api/ai/extract-resi', (req, res) => {
   const items: { filename: string; base64: string; mimeType: string }[] = [];
+  const fields: Record<string, string> = {};
   const errors: string[] = [];
   let processed = 0;
 
@@ -637,6 +638,10 @@ app.post('/api/ai/extract-resi', (req, res) => {
       message: `Invalid multipart request: ${e?.message || 'unknown'}`
     });
   }
+
+  busboy.on('field', (name, value) => {
+    fields[name] = value;
+  });
 
   busboy.on('file', (fieldname, file, info) => {
     const chunks: Buffer[] = [];
@@ -682,9 +687,29 @@ app.post('/api/ai/extract-resi', (req, res) => {
       });
     }
     try {
-      // Multi-model: gambar yang gagal dibaca model pertama otomatis
-      // dilanjutkan ke model berikutnya (lihat aiExtract.ts).
-      const batch = await extractResiBatchKiosapi(items, 2);
+      // Klien mengirim satu model per request agar tiap model punya waktu
+      // penuh dan foto berikutnya tidak menabrak rate limit. Kalau field
+      // `model` tidak ada, endpoint tetap memakai rantai KIOSAPI_MODELS.
+      const selectedModel = (fields.model || '').trim();
+      const { models: configuredModels } = getKiosapiRuntimeConfig();
+      if (
+        selectedModel &&
+        !configuredModels.some((m) => m.toLowerCase() === selectedModel.toLowerCase())
+      ) {
+        return res.status(400).json({
+          status: 400,
+          message: `Model "${selectedModel}" tidak ada di KIOSAPI_MODELS.`,
+          models: configuredModels
+        });
+      }
+
+      // Multi-model fallback tetap berjalan di dalam satu request kalau
+      // `model` tidak dikirim. Alur web utama memakai satu model/request.
+      const batch = await extractResiBatchKiosapi(
+        items,
+        1,
+        selectedModel ? [selectedModel] : undefined
+      );
       return res.json({
         status: 200,
         code: 200,
@@ -806,8 +831,8 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   }
 });
 
-// Batas waktu function di Vercel. Vision + retry butuh lebih dari default
-// 10 detik; 60 detik cukup untuk 2 gambar paralel (lihat aiExtract.ts).
+// Batas waktu function di Vercel. Satu gambar + satu model diberi waktu
+// ±42 detik, masih di bawah batas 60 detik (lihat aiExtract.ts).
 export const config = { maxDuration: 60 };
 
 // Export `app` agar server.ts (dev only) bisa import tanpa menyebabkan

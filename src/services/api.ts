@@ -368,29 +368,41 @@ export async function fetchPricelistCities(): Promise<PricelistCity> {
 // ----------------- AI Ekstrak Resi (KiosAPI) -----------------
 
 // Batas Vercel untuk body request serverless adalah 4,5 MB. Kompres gambar
-// besar di browser dan kirim maksimal 2 foto per request. Concurrency
-// KiosAPI group Free sangat terbatas, jadi request kecil + jeda lebih aman
-// daripada mengirim 5 gambar sekaligus.
+// besar di browser. Foto dikirim SATU per request: group Free KiosAPI sangat
+// terbatas, dan cara ini memberi tiap model waktu ±42 detik (bukan 8 detik).
 const MAX_IMAGE_EDGE = 1600;
 const MAX_IMAGE_BYTES = 1_500_000;
-const MAX_BATCH_BYTES = 3_500_000;
-const MAX_BATCH_FILES = 2;
+// Base64 membengkak ~33%; 3 MB masih aman di bawah limit body Vercel 4,5 MB.
+const MAX_BATCH_BYTES = 3_000_000;
+const PER_IMAGE_DELAY_MS = 1_200;
+const RATE_LIMIT_COOLDOWN_MS = 12_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Hanya error sementara yang layak dicoba ulang; error key/model tidak. */
-function isRetryableAiError(message?: string): boolean {
-  if (!message) return false;
-  if (/KIOSAPI_API_KEY|HTTP 40[13]|tidak ada di daftar|tidak tersedia untuk API key|terlalu besar|HTTP 413/i.test(message)) {
-    return false;
+/** fetch dengan batas waktu; AbortController dipakai agar kompatibel luas. */
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
-  return (
-    /429|rate.?limit|sibuk|timeout|jaringan|network|fetch failed|econn|socket|aborted|tidak mengembalikan hasil/i.test(
-      message
-    ) || /\b5\d\d\b/.test(message)
-  );
+}
+
+function isRateLimitAiError(message?: string): boolean {
+  return /429|rate.?limit|terlalu banyak permintaan|sibuk/i.test(message || '');
+}
+
+function isFatalAiError(message?: string): boolean {
+  return /KIOSAPI_API_KEY|API key .*ditolak|HTTP 40[13]/i.test(message || '');
 }
 
 /** Perkecil foto besar agar muat di limit Vercel; kalau gagal, pakai aslinya. */
@@ -423,12 +435,14 @@ async function compressImage(file: File): Promise<File> {
   }
 }
 
-/** Kirim satu batch kecil ke server; hasil selalu urut sesuai input. */
-async function requestExtractBatch(chunk: File[]): Promise<ExtractedResi[]> {
+/** Kirim satu foto dengan satu model; hasil selalu urut sesuai input. */
+async function requestExtractBatch(chunk: File[], model?: string): Promise<ExtractedResi[]> {
   const fd = new FormData();
   for (const file of chunk) fd.append('files', file, file.name);
+  if (model) fd.append('model', model);
 
-  const res = await fetch('/api/ai/extract-resi', { method: 'POST', body: fd });
+  // Jangan menggantung selamanya kalau serverless macet.
+  const res = await fetchWithTimeout('/api/ai/extract-resi', { method: 'POST', body: fd }, 75_000);
   const json = await res.json().catch(() => ({} as any));
   if (!res.ok || json?.status !== 200) {
     throw new Error(json?.message || `HTTP ${res.status}: Gagal extract resi`);
@@ -447,19 +461,36 @@ async function requestExtractBatch(chunk: File[]): Promise<ExtractedResi[]> {
 
 /**
  * Kirim 1–50 gambar ke /api/ai/extract-resi (KiosAPI multi-model).
- * Server mencoba rantai model berurutan: gambar yang gagal dibaca model
- * pertama otomatis dilanjutkan ke model berikutnya. Foto dikirim 2 per
- * request agar tidak menabrak rate limit group Free, lalu foto yang masih
- * gagal karena error sementara dicoba ulang satu per satu.
+ *
+ * Foto diproses SATU PER SATU. Tiap foto dicoba ke model pertama; kalau
+ * gagal, model berikutnya dicoba lewat request baru. Dengan begitu tiap
+ * model punya waktu ±42 detik (bukan 8 detik) dan foto tidak saling
+ * menabrak rate limit group Free. Foto yang sudah berhasil tidak diulang.
  */
 export async function extractResiWithAI(
   files: File[],
   onProgress?: (completed: number, total: number) => void,
-  onStatus?: (message: string | null) => void
+  onStatus?: (message: string | null) => void,
+  modelChain?: string[]
 ): Promise<ExtractedResi[]> {
   if (files.length === 0) return [];
   if (files.length > 50) {
     throw new Error('Maksimal 50 gambar per request.');
+  }
+
+  let chain = (modelChain || []).map((m) => m.trim()).filter(Boolean);
+  if (chain.length === 0) {
+    try {
+      const health = await getAiHealth();
+      chain = health.models.length > 0 ? health.models : health.model ? [health.model] : [];
+    } catch {
+      chain = [];
+    }
+  }
+  // Buang duplikat tanpa mengubah urutan prioritas.
+  chain = [...new Map(chain.map((m) => [m.toLowerCase(), m])).values()];
+  if (chain.length === 0) {
+    throw new Error('Daftar model AI belum tersedia. Tunggu status "AI siap" lalu coba lagi.');
   }
 
   onStatus?.('Menyiapkan dan mengompres gambar…');
@@ -475,80 +506,96 @@ export async function extractResiWithAI(
     );
   }
 
-  // Susun batch berdasarkan jumlah file dan total ukuran.
-  const batches: File[][] = [];
-  let batch: File[] = [];
-  let batchBytes = 0;
-  for (const file of prepared) {
-    if (batch.length > 0 && (batch.length >= MAX_BATCH_FILES || batchBytes + file.size > MAX_BATCH_BYTES)) {
-      batches.push(batch);
-      batch = [];
-      batchBytes = 0;
-    }
-    batch.push(file);
-    batchBytes += file.size;
-  }
-  if (batch.length > 0) batches.push(batch);
-
   const results: ExtractedResi[] = new Array(prepared.length);
   let completed = 0;
   let fatalError: string | null = null;
 
   onStatus?.('Membaca data resi dengan AI (multi-model)…');
-  for (const chunk of batches) {
-    const start = completed;
-    let chunkResults: ExtractedResi[];
-    try {
-      chunkResults = await requestExtractBatch(chunk);
-    } catch (e: any) {
-      const message = e?.message || 'Gagal extract resi';
-      chunkResults = chunk.map((file) => ({ filename: file.name, ok: false, error: message }));
-      fatalError = message;
-    }
+  for (let index = 0; index < prepared.length; index++) {
+    const file = prepared[index];
 
-    chunkResults.forEach((result, i) => {
-      results[start + i] = result;
-    });
-    completed += chunk.length;
-    onProgress?.(Math.min(completed, prepared.length), prepared.length);
-
-    // Error batch biasanya sistemik (key/quota/jaringan). Hentikan sisa
-    // batch; foto yang belum diproses akan ikut dicoba ulang di bawah.
-    if (fatalError) break;
-  }
-
-  for (let i = 0; i < prepared.length; i++) {
-    if (!results[i]) {
-      results[i] = {
-        filename: prepared[i].name,
+    if (fatalError) {
+      results[index] = {
+        filename: file.name,
         ok: false,
-        error: fatalError || 'Tidak diproses.'
+        error: fatalError,
+        modelsTried: []
       };
+      completed++;
+      onProgress?.(completed, prepared.length);
+      continue;
     }
-  }
 
-  // Retry pass: rate limit Free sering pulih setelah beberapa detik.
-  const retryIndexes = results
-    .map((result, index) => ({ result, index }))
-    .filter(({ result }) => !result.ok && isRetryableAiError(result.error))
-    .map(({ index }) => index);
+    const modelsTried: string[] = [];
+    let lastError = '';
+    let lastRetryAfterMs: number | undefined;
+    let success: ExtractedResi | null = null;
+    let fatal = false;
 
-  if (retryIndexes.length > 0) {
-    onStatus?.(`Menunggu rate limit pulih, lalu mencoba ulang ${retryIndexes.length} foto…`);
-    await sleep(3_000);
+    for (let m = 0; m < chain.length; m++) {
+      const model = chain[m];
+      modelsTried.push(model);
+      onStatus?.(
+        `Foto ${index + 1}/${prepared.length}: model ${m + 1}/${chain.length} (${model})…`
+      );
 
-    let retried = 0;
-    for (const index of retryIndexes) {
-      retried++;
-      onStatus?.(`Mencoba ulang ${retried}/${retryIndexes.length}: ${prepared[index].name}`);
+      let result: ExtractedResi | null = null;
       try {
-        const [retryResult] = await requestExtractBatch([prepared[index]]);
-        if (retryResult?.ok) results[index] = retryResult;
-      } catch {
-        // Biarkan error awal tetap tampil.
+        const [first] = await requestExtractBatch([file], model);
+        result = first || null;
+      } catch (e: any) {
+        const message = e?.message || 'Gagal menghubungi server AI.';
+        result = { filename: file.name, ok: false, error: message };
+        if (isFatalAiError(message)) fatal = true;
       }
-      if (retried < retryIndexes.length) await sleep(2_000);
+
+      if (result?.ok) {
+        success = { ...result, modelsTried: [...modelsTried] };
+        break;
+      }
+
+      lastError = result?.error || lastError || 'Model tidak mengembalikan hasil.';
+      lastRetryAfterMs = result?.retryAfterMs;
+      if (result?.fatal || isFatalAiError(lastError)) {
+        fatal = true;
+        break;
+      }
+
+      // Rate limit Free bersifat sementara: beri jeda sebelum model
+      // berikutnya supaya tidak menambah beban server yang sedang penuh.
+      if (m < chain.length - 1) {
+        if (isRateLimitAiError(lastError)) {
+          const waitMs = Math.min(
+            Math.max(lastRetryAfterMs || 0, RATE_LIMIT_COOLDOWN_MS + m * 3_000),
+            MAX_RATE_LIMIT_COOLDOWN_MS
+          );
+          onStatus?.(
+            `Rate limit KiosAPI. Menunggu ${Math.ceil(waitMs / 1000)} detik sebelum mencoba ${chain[m + 1]}…`
+          );
+          await sleep(waitMs);
+        } else {
+          await sleep(700);
+        }
+      }
     }
+
+    results[index] =
+      success || {
+        filename: file.name,
+        ok: false,
+        error: lastError || 'Semua model AI gagal membaca gambar ini.',
+        modelsTried: [...modelsTried],
+        retryAfterMs: lastRetryAfterMs,
+        fatal
+      };
+
+    if (fatal) {
+      fatalError = lastError || 'API key KiosAPI ditolak.';
+    }
+
+    completed++;
+    onProgress?.(completed, prepared.length);
+    if (index < prepared.length - 1 && !fatalError) await sleep(PER_IMAGE_DELAY_MS);
   }
 
   onStatus?.(null);

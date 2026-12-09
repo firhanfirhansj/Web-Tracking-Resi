@@ -22,6 +22,10 @@ export interface ExtractedResi {
   model?: string;
   /** Model yang sudah dicoba untuk gambar ini, berurutan. */
   modelsTried?: string[];
+  /** True kalau API key ditolak — semua foto lain ikut berhenti. */
+  fatal?: boolean;
+  /** Saran jeda dari Retry-After KiosAPI sebelum mencoba lagi. */
+  retryAfterMs?: number;
 }
 
 export interface ModelStageStat {

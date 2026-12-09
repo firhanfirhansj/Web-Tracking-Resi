@@ -4,13 +4,14 @@
 // Service untuk ekstrak data resi dari gambar via KiosAPI.
 //
 // Alur multi-model (Ekspor Data Resi):
-//   1. Semua gambar diproses dengan model pertama.
-//   2. Gambar yang berhasil langsung selesai (tidak dikirim ke model lain).
-//   3. Gambar yang gagal OTOMATIS dilanjutkan ke model berikutnya, berurutan,
-//      sampai salah satu model berhasil atau rantai model habis.
-//      Contoh: upload 10 resi, model pertama berhasil 3 → 7 resi sisanya
-//      diproses model kedua, lalu sisanya lagi ke model ketiga, dst.
-//   4. Model dibaca dari env KIOSAPI_MODELS (atau daftar default di bawah).
+//   1. Klien memproses gambar SATU PER SATU agar tidak menabrak rate limit.
+//   2. Tiap gambar dikirim dengan satu model. Kalau gagal, model berikutnya
+//      dicoba pada request baru — jadi tiap model punya waktu penuh dan
+//      serverless tidak kehabisan waktu.
+//   3. Gambar yang berhasil langsung selesai (tidak dikirim ke model lain).
+//   4. Endpoint tetap mendukung rantai model sekaligus (tanpa field `model`)
+//      untuk kompatibilitas, tetapi alur utama web memakai satu model/request.
+//   5. Model dibaca dari env KIOSAPI_MODELS (atau daftar default di bawah).
 //
 // Format vision WAJIB: content = [{ type: "text" }, { type: "image_url" }]
 // (format lama `images: [...]` + `format: "json"` adalah format Ollama,
@@ -47,6 +48,8 @@ export interface ExtractedResi {
   modelsTried?: string[];
   /** True kalau kegagalan bersifat fatal (API key ditolak) → rantai model dihentikan. */
   fatal?: boolean;
+  /** Saran jeda dari server (header Retry-After) sebelum mencoba lagi. */
+  retryAfterMs?: number;
 }
 
 /** Statistik satu tahap model di dalam satu batch. */
@@ -272,20 +275,31 @@ function normalizeKeys(input: any): ExtractedResi['data'] {
 // Batas waktu
 // --------------------------------------------------------------------
 // Satu request serverless Vercel dibatasi maxDuration 60 detik (vercel.json).
-// Klien mengirim maksimal 2 foto per request. Karena itu tiap model diberi
-// jatah waktu kecil: 5 model x 8,5 detik = ~42 detik, masih di bawah 60 detik.
-// Tanpa batas per-model, model pertama bisa menghabiskan seluruh waktu dan
-// model berikutnya tidak pernah dicoba (bug lama).
-const MODEL_MAX_ATTEMPTS = 2;
-const REQUEST_TIMEOUT_MS = 8_000;
-const MODEL_DEADLINE_MS = 8_500;
+// Klien mengirim SATU foto dengan SATU model per request, sehingga model
+// mendapat waktu penuh ±42 detik (bukan 8 detik seperti versi lama).
+// Model berikutnya dicoba lewat request baru oleh klien, bukan di dalam
+// request yang sama — ini yang membuat fallback 5 model tetap muat di Vercel.
+const MODEL_MAX_ATTEMPTS = 1;
+const REQUEST_TIMEOUT_MS = 42_000;
+const MODEL_DEADLINE_MS = 42_000;
 const BATCH_DEADLINE_MS = 50_000;
-const MIN_ATTEMPT_TIME_MS = 1_500;
+const MIN_ATTEMPT_TIME_MS = 2_000;
 const MAX_RETRY_DELAY_MS = 6_000;
 const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Nilai mentah Retry-After (ms) untuk diteruskan ke klien. */
+function getRetryAfterMs(res: Response | null): number | undefined {
+  const header = res?.headers.get('retry-after');
+  if (!header) return undefined;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const date = Date.parse(header);
+  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
+  return undefined;
 }
 
 /** Delay dari header Retry-After, atau backoff 1s/2s + jitter. */
@@ -323,7 +337,9 @@ function describeHttpError(status: number, body: string, model: string): string 
 }
 
 const SYSTEM_PROMPT =
-  'Kamu adalah AI OCR data resi pengiriman Indonesia. ' +
+  'Kamu adalah AI OCR data resi pengiriman Indonesia yang sangat teliti. ' +
+  'Gambar bisa berupa label cetak, struk thermal, tulisan tangan, atau screenshot aplikasi ekspedisi. ' +
+  'Baca teks sekecil mungkin, termasuk nama pengirim/penerima dan angka ongkir. ' +
   'Jawab HANYA dengan satu objek JSON valid, tanpa markdown dan tanpa penjelasan.';
 
 const USER_PROMPT = `Baca gambar resi ini dan ekstrak datanya.
@@ -331,11 +347,11 @@ const USER_PROMPT = `Baca gambar resi ini dan ekstrak datanya.
 Balas dengan JSON persis berstruktur ini:
 {
   "ekspedisi": "nama kurir, mis. JNE / J&T / SiCepat / J&T Cargo",
-  "pengirim": "nama pengirim",
-  "penerima": "nama penerima",
+  "pengirim": "nama pengirim / shipper",
+  "penerima": "nama penerima / consignee",
   "tujuan": "kota/kabupaten tujuan",
   "tanggalKirim": "tanggal kirim (YYYY-MM-DD atau teks apa adanya)",
-  "noResi": "nomor resi",
+  "noResi": "nomor resi / AWB",
   "alamat": "alamat lengkap penerima",
   "harga": 0,
   "loadKg": 0,
@@ -346,8 +362,19 @@ Balas dengan JSON persis berstruktur ini:
 Aturan:
 - Jika field tidak ada atau tidak terbaca, isi null. Jangan mengarang.
 - harga, loadKg, jumlahBarang, dan asuransi harus angka murni tanpa titik, koma, atau "Rp".
+- loadKg dalam kilogram (boleh desimal).
 - noResi tanpa spasi.
-- loadKg dalam kilogram.`;
+- Abaikan teks dekoratif dan angka barcode yang bukan nomor resi.
+- Prioritaskan nama pengirim, nama penerima, nomor resi, alamat, dan ongkir.
+
+Hint awalan noResi (pakai untuk mengoreksi hasil OCR yang terpotong):
+- MEX: diawali "10238"
+- Lion: diawali "11LP"
+- J&T Cargo: diawali "2016"
+- Herona: diawali "BKSA"
+- CMC: diawali "103"
+- Indah Cargo: diawali "BKS1CS"
+Jika tidak cocok dengan hint mana pun, tulis nomor resi apa adanya.`;
 
 /** Bagian gambar untuk format vision OpenAI-compatible. */
 function buildImagePart(imageBase64: string, mimeType: string) {
@@ -384,9 +411,9 @@ export interface ExtractResiOptions {
   model?: string;
   /** Rantai model kalau `model` tidak diisi. */
   models?: string[];
-  /** Jumlah percobaan per model (default 2). */
+  /** Jumlah percobaan per model (default 1; retry diatur klien). */
   attempts?: number;
-  /** Batas waktu satu model untuk satu gambar (default 8,5 detik). */
+  /** Batas waktu satu model untuk satu gambar (default 42 detik). */
   deadlineMs?: number;
 }
 
@@ -411,6 +438,7 @@ export async function extractResiFromImage(
 
   const modelsTried: string[] = [];
   let lastError = '';
+  let lastRetryAfterMs: number | undefined;
 
   for (const tryModel of modelsToTry) {
     modelsTried.push(tryModel);
@@ -449,10 +477,18 @@ export async function extractResiFromImage(
         if (!res.ok) {
           const errText = await res.text().catch(() => '');
           lastError = describeHttpError(res.status, errText, tryModel);
+          if (res.status === 429) lastRetryAfterMs = getRetryAfterMs(res);
 
           // API key ditolak → semua model pada key ini juga akan ditolak.
           if (res.status === 401 || res.status === 403) {
-            return { filename, ok: false, error: lastError, modelsTried, fatal: true };
+            return {
+              filename,
+              ok: false,
+              error: lastError,
+              modelsTried,
+              fatal: true,
+              retryAfterMs: lastRetryAfterMs
+            };
           }
 
           if (RETRYABLE_HTTP_STATUS.has(res.status) && attempt < attempts - 1) {
@@ -539,7 +575,8 @@ export async function extractResiFromImage(
     filename,
     ok: false,
     error: lastError || 'Semua model KiosAPI gagal memproses gambar.',
-    modelsTried
+    modelsTried,
+    retryAfterMs: lastRetryAfterMs
   };
 }
 
@@ -553,14 +590,20 @@ export async function extractResiFromImage(
  */
 export async function extractResiBatchKiosapi(
   items: { filename: string; base64: string; mimeType?: string }[],
-  concurrency: number = 2
+  concurrency: number = 1,
+  modelsOverride?: string[]
 ): Promise<BatchExtractResult> {
-  const { models } = getKiosapiConfig();
+  const { models: configuredModels } = getKiosapiConfig();
+  const models =
+    modelsOverride && modelsOverride.length > 0
+      ? uniqueModels(modelsOverride)
+      : configuredModels;
   const safeConcurrency = Math.max(1, Math.min(4, Math.floor(concurrency) || 1));
 
   const results: (ExtractedResi | undefined)[] = new Array(items.length).fill(undefined);
   const triedModels: string[][] = items.map(() => []);
   const lastErrorPerItem: string[] = items.map(() => '');
+  const lastRetryAfterPerItem: (number | undefined)[] = items.map(() => undefined);
   const modelStats: ModelStageStat[] = [];
 
   let pending = items.map((_, index) => index);
@@ -593,7 +636,7 @@ export async function extractResiBatchKiosapi(
             item.filename,
             item.base64,
             item.mimeType || 'image/jpeg',
-            { model, deadlineMs }
+            { model, deadlineMs, attempts: 1 }
           );
           return { index, result };
         })
@@ -606,6 +649,7 @@ export async function extractResiBatchKiosapi(
         } else {
           triedModels[index].push(model);
           lastErrorPerItem[index] = result.error || '';
+          lastRetryAfterPerItem[index] = result.retryAfterMs;
           if (result.fatal) fatalError = result.error || 'API key KiosAPI ditolak.';
           nextPending.push(index);
         }
@@ -625,7 +669,8 @@ export async function extractResiBatchKiosapi(
         fatalError ||
         lastErrorPerItem[index] ||
         'Semua model KiosAPI gagal membaca gambar ini.',
-      modelsTried: triedModels[index]
+      modelsTried: triedModels[index],
+      retryAfterMs: lastRetryAfterPerItem[index]
     };
   }
 
@@ -636,7 +681,8 @@ export async function extractResiBatchKiosapi(
           filename: items[index].filename,
           ok: false,
           error: 'Tidak diproses.',
-          modelsTried: triedModels[index]
+          modelsTried: triedModels[index],
+          retryAfterMs: lastRetryAfterPerItem[index]
         }
     ),
     models,
